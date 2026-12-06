@@ -32,7 +32,7 @@ import logging
 import socket
 import time
 import re
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timezone, timedelta, tzinfo
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from typing import Generator, List, Dict, Optional, Tuple, Any
 import json
@@ -142,26 +142,76 @@ class InvalidStatusStringException(Exception):
 StatusType = Tuple[str, float, int]
 
 
-def _parse_zm_datetime(value: Optional[str]) -> Optional[datetime]:
-    """Parse a ZoneMinder events-API datetime string ('YYYY-MM-DD HH:MM:SS')
-    into a UTC-aware ``datetime``, or ``None`` if unset/unparseable.
+def _zm_local_to_aware(naive: datetime, zm_tz: Optional[tzinfo]) -> datetime:
+    """Attach the ZoneMinder server's timezone to a naive ZM wall-clock time.
 
-    The ZoneMinder API serializes event StartDateTime/EndDateTime in **UTC**,
-    regardless of the server's local timezone. We therefore attach UTC tzinfo
-    and callers must compare against ``datetime.now(timezone.utc)`` -- comparing
-    against a naive local ``datetime.now()`` would be wrong by the local UTC
-    offset (e.g. events appearing hours in the future). Note this differs from
-    :meth:`ZmExporter._parse_zmdc_status`, whose daemon-status strings are in
-    local time.
+    Every timestamp ZoneMinder hands us as a string -- event
+    ``StartDateTime``/``EndDateTime`` from the API, and the ``running since``
+    time in ``zmdc.pl`` daemon status -- is wall-clock time in the **ZM
+    server's** local timezone, with no offset. To turn one into an instant it
+    must be interpreted in *that* timezone, not this process's: the exporter
+    usually runs in its own container, often as UTC, while ZM runs in local
+    time. ``zm_tz`` of ``None`` means the ZM timezone is unknown, and falls
+    back to this process's local timezone (correct only if the two match).
+    """
+    if zm_tz is None:
+        return naive.astimezone()
+    return naive.replace(tzinfo=zm_tz)
+
+
+def _parse_zm_datetime(
+    value: Optional[str], zm_tz: Optional[tzinfo]
+) -> Optional[datetime]:
+    """Parse a ZoneMinder events-API datetime string ('YYYY-MM-DD HH:MM:SS')
+    into a timezone-aware ``datetime``, or ``None`` if unset/unparseable.
+
+    The ZoneMinder API serializes event StartDateTime/EndDateTime in the ZM
+    **server's local timezone** (see :func:`_zm_local_to_aware`), so the value
+    is interpreted in ``zm_tz``. The result is aware, so callers can subtract
+    it from ``datetime.now(timezone.utc)`` regardless of this process's TZ.
     """
     if not value:
         return None
     try:
-        return datetime.strptime(
-            value, '%Y-%m-%d %H:%M:%S'
-        ).replace(tzinfo=timezone.utc)
+        naive: datetime = datetime.strptime(value, '%Y-%m-%d %H:%M:%S')
     except (ValueError, TypeError):
         return None
+    return _zm_local_to_aware(naive, zm_tz)
+
+
+def parse_zmdc_status(
+    status: str, zm_tz: Optional[tzinfo], now: Optional[datetime] = None
+) -> StatusType:
+    """Parse a ``zmdc.pl status`` string, as returned by the ZM API's
+    ``monitors/daemonStatus`` endpoint, into ``(command, age_seconds, pid)``.
+
+    The string looks like ``'zmc -m 1' running since 26/12/06 10:50:21, pid =
+    1234``. zmdc.pl formats the start time with
+    ``strftime('%y/%m/%d %H:%M:%S', localtime($process->{started}))``: the ZM
+    server's local wall-clock time, with no offset. It is therefore
+    interpreted in ``zm_tz`` and compared against an aware ``now`` (default:
+    the current time), so the age is correct whatever this process's timezone
+    is. Comparing it against a naive local ``datetime.now()`` instead is off by
+    the difference between the two timezones' UTC offsets.
+    """
+    m: Optional[re.Match]
+    if not (m := ZmExporter.STATUS_RE.match(status)):
+        raise InvalidStatusStringException(
+            f'Not a parseable status: {status}'
+        )
+    started: datetime = _zm_local_to_aware(
+        datetime(
+            year=int(f'20{m.group("year")}'),
+            month=int(m.group('month')), day=int(m.group('day')),
+            hour=int(m.group('hour')), minute=int(m.group('minute')),
+            second=int(m.group('second'))
+        ),
+        zm_tz
+    )
+    if now is None:
+        now = datetime.now(timezone.utc)
+    age: float = (now - started).total_seconds()
+    return m.group('command'), age, int(m.group('pid'))
 
 
 def _event_int(raw: Dict[str, Any], key: str) -> int:
@@ -185,6 +235,7 @@ def aggregate_events(
     now: datetime,
     window_seconds: int,
     grace_seconds: int,
+    zm_tz: Optional[tzinfo],
 ) -> Dict[int, Dict[str, Any]]:
     """Aggregate raw ZM event dicts (``Event.get()`` output) into per-monitor
     recording-persistence facts. Pure function -- no I/O -- so it is unit
@@ -203,6 +254,10 @@ def aggregate_events(
 
     Windowed counters default to 0 for every id in ``monitor_ids`` so callers
     can emit a series for every monitor even when it had no recent events.
+
+    ``now`` must be timezone-aware. ``zm_tz`` is the ZM server's timezone, in
+    which event ``EndDateTime`` values are interpreted (see
+    :func:`_parse_zm_datetime`).
     """
     def _blank() -> Dict[str, Any]:
         return {
@@ -222,7 +277,7 @@ def aggregate_events(
             eid = int(raw['Id'])
         except (KeyError, ValueError, TypeError):
             continue
-        end_dt = _parse_zm_datetime(raw.get('EndDateTime'))
+        end_dt = _parse_zm_datetime(raw.get('EndDateTime'), zm_tz)
         if end_dt is None:
             # still-open / in-progress event: no final size yet -> ignore
             continue
@@ -306,29 +361,61 @@ class ZmExporter:
         self._event_query_limit: int = int(
             os.environ.get('ZM_EVENT_QUERY_LIMIT', '500')
         )
-        # ZoneMinder's events API filters by StartTime in the ZM SERVER's local
-        # timezone (while returning EndDateTime in UTC -- yes, inconsistent). We
-        # compute the events query's `from` bound in an explicit timezone so it
-        # is correct regardless of THIS process's timezone -- the exporter
-        # container often runs as UTC even when ZM does not, which would push
-        # the bound into the future and return zero events. Source the tz from
-        # ZM_EVENT_QUERY_TZ, then TZ; if neither resolves, fall back to a
-        # process-local relative bound (correct only when this process's tz
-        # already matches the ZM server's).
-        self._event_query_tz: Optional[ZoneInfo] = None
+        # Timestamps ZoneMinder gives us as strings (event Start/EndDateTime,
+        # and zmdc.pl's "running since") are wall-clock time in the ZM
+        # SERVER's timezone, which need not be this process's (the exporter
+        # container often runs as UTC while ZM runs in local time). The ZM
+        # timezone comes from ZM_TIMEZONE (or the older ZM_EVENT_QUERY_TZ) if
+        # set; otherwise it is asked of the ZM API (host/getTimeZone) on first
+        # use; failing both, it falls back to this process's local timezone.
+        # See _zm_timezone().
+        self._zm_tz_override: Optional[ZoneInfo] = None
+        self._zm_tz_from_api: Optional[ZoneInfo] = None
         tz_name: Optional[str] = (
-            os.environ.get('ZM_EVENT_QUERY_TZ') or os.environ.get('TZ')
+            os.environ.get('ZM_TIMEZONE')
+            or os.environ.get('ZM_EVENT_QUERY_TZ')
         )
         if tz_name:
             try:
-                self._event_query_tz = ZoneInfo(tz_name)
+                self._zm_tz_override = ZoneInfo(tz_name)
             except (ZoneInfoNotFoundError, ValueError) as ex:
                 logger.warning(
-                    'Could not resolve timezone %r for event queries (%s); '
-                    'falling back to process-local time. Ensure the tzdata '
-                    'package is installed or set a valid ZM_EVENT_QUERY_TZ.',
+                    'Could not resolve ZM_TIMEZONE %r (%s); asking the ZM API '
+                    'for its timezone instead. Ensure the tzdata package is '
+                    'installed and the name is a valid IANA timezone.',
                     tz_name, ex
                 )
+
+    def _zm_timezone(self) -> Optional[tzinfo]:
+        """Return the ZoneMinder server's timezone, or ``None`` if unknown
+        (callers then fall back to this process's local timezone).
+
+        An explicit ``ZM_TIMEZONE`` wins. Otherwise the ZM API's
+        ``host/getTimeZone`` (PHP's ``date_default_timezone_get()``, which ZM
+        sets from its ``ZM_TIMEZONE`` option) is queried once and cached; a
+        failed lookup is retried on the next call.
+        """
+        if self._zm_tz_override is not None:
+            return self._zm_tz_override
+        if self._zm_tz_from_api is not None:
+            return self._zm_tz_from_api
+        url: str = self._api.api_url + '/host/getTimeZone.json'
+        try:
+            logger.debug('GET %s', url)
+            resp: dict = self._api._make_request(url=url)
+            self._zm_tz_from_api = ZoneInfo(resp['tz'])
+            logger.info(
+                'ZoneMinder server timezone (from API): %s',
+                self._zm_tz_from_api
+            )
+        except Exception as ex:
+            logger.warning(
+                'Could not determine the ZoneMinder server timezone from %s '
+                '(%s); interpreting ZM timestamps in this process\'s local '
+                'timezone. Set ZM_TIMEZONE if that is not the ZM timezone.',
+                url, ex
+            )
+        return self._zm_tz_from_api
 
     def collect(self) -> Generator[Metric, None, None]:
         logger.debug('Beginning collection')
@@ -360,20 +447,7 @@ class ZmExporter:
         logger.debug('Finished collection')
 
     def _parse_zmdc_status(self, status: str) -> StatusType:
-        m: Optional[re.Match]
-        if not (m := self.STATUS_RE.match(status)):
-            raise InvalidStatusStringException(
-                f'Not a parseable status: {status}'
-            )
-        dt: datetime = datetime(
-            year=int(f'20{m.group("year")}'),
-            month=int(m.group('month')), day=int(m.group('day')),
-            hour=int(m.group('hour')), minute=int(m.group('minute')),
-            second=int(m.group('second'))
-        )
-        now: datetime = datetime.now()
-        age: float = (now - dt).total_seconds()
-        return m.group('command'), age, int(m.group('pid'))
+        return parse_zmdc_status(status, self._zm_timezone())
 
     def _do_monitors(self) -> Generator[Metric, None, None]:
         logger.debug('Querying monitors')
@@ -697,17 +771,15 @@ class ZmExporter:
         grace: int = self._event_grace_seconds
         # Fetch events whose StartTime is within the window plus a 15-minute
         # pad (ZM filters by StartTime; the pad covers long events that ended
-        # inside the window). Compute the bound in the ZM server timezone when
-        # known so it is correct even if this process runs as UTC; otherwise
-        # fall back to a process-local relative bound.
+        # inside the window). ZM compares StartTime in its own timezone, so
+        # the bound is computed in that timezone; computed in this process's
+        # (often UTC) it can land in the future and match no events at all.
+        # (datetime.now(None) is process-local, the fallback when unknown.)
+        zm_tz: Optional[tzinfo] = self._zm_timezone()
         pad_seconds: int = window + 15 * 60
-        if self._event_query_tz is not None:
-            from_bound: str = (
-                datetime.now(self._event_query_tz)
-                - timedelta(seconds=pad_seconds)
-            ).strftime('%Y-%m-%d %H:%M:%S')
-        else:
-            from_bound = f'{pad_seconds // 60} minutes ago'
+        from_bound: str = (
+            datetime.now(zm_tz) - timedelta(seconds=pad_seconds)
+        ).strftime('%Y-%m-%d %H:%M:%S')
         options: Dict[str, Any] = {
             'from': from_bound,
             'limit': self._event_query_limit,
@@ -721,12 +793,12 @@ class ZmExporter:
             logger.error('Error querying events: %s', ex, exc_info=True)
             return
         logger.debug('Fetched %d events for window', len(raw_events))
-        # ZM's events API returns event datetimes in UTC (see
-        # _parse_zm_datetime), so compare against a UTC-aware now.
+        # Event datetimes are ZM-server wall-clock time; aggregate_events
+        # makes them aware in zm_tz and compares against an aware now.
         now: datetime = datetime.now(timezone.utc)
         agg: Dict[int, Dict[str, Any]] = aggregate_events(
             raw_events, list(self._monitor_id_to_name.keys()),
-            now, window, grace
+            now, window, grace, zm_tz
         )
 
         last_disk = LabeledGaugeMetricFamily(
